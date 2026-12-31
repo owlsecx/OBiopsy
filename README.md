@@ -4,17 +4,17 @@
 file identity · entropy · hashes · strings · PE/ELF · YARA-style patterns · browser artifacts</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000" alt="Platform Linux"/>
-  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000" alt="Category OForensics"/>
-  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000" alt="License GPL-3.0-only"/>
-  <img src="https://img.shields.io/badge/Python%203-0a0a0a?style=flat-square&labelColor=b30000" alt="Python 3"/>
-  <img src="https://img.shields.io/badge/Deps-stdlib%20only-0a0a0a?style=flat-square&labelColor=b30000" alt="Deps stdlib only"/>
-  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000" alt="OwlSec Toolkit"/>
-  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000" alt="Version 1.0"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Python%203-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Deps-stdlib%20only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-2.0.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
 <p align="center">
-  <a href="https://github.com/owlsecx/OBiopsy/releases/tag/v1.0"><b>⬇️ Download v1.0</b></a> ·
+  <a href="https://github.com/owlsecx/OBiopsy/releases/tag/v2.0.0"><b>⬇️ Download v2.0.0</b></a> ·
   <a href="https://owlsec.org"><b>owlsec.org</b></a>
 </p>
 
@@ -59,20 +59,22 @@ report, and also works as a one-line command in a pipeline. That is OBiopsy.
 ## ✨ Features
 
 - **File identity** from 70+ magic-byte signatures, with a text/binary fallback
-- **Shannon entropy** with a packed/encrypted verdict
+- **Shannon entropy** of the whole file; high values are named only where no known compressed format explains them
 - **Hashes** — MD5 / SHA1 / SHA256 (+ SHA512 / BLAKE2b)
-- **Metadata** — size, MAC timestamps, permissions, owner, inode
+- **Metadata** — size, timestamps, permissions, owner, inode; read before anything else, and files are
+  opened without changing their access time where the system allows it
 - **String extractor** — ASCII + UTF-16LE with offsets and grep filter
 - **Hex viewer** — paged, interactive, with goto
 - **PE / ELF inspector** — machine, sections, entry point, subsystem, flags
 - **YARA-style pattern scan** — injection APIs, LOLBins, ransomware, credential
   dumpers, hardcoded IPs and more
-- **Browser artifacts** — Chrome / Edge / Brave / Firefox history, cookies,
-  downloads and saved logins, with profile auto-detection
+- **Browser artifacts** — Chrome / Edge / Brave / Firefox history, search terms, cookies,
+  downloads, bookmarks and saved logins (names, no passwords), what still stands in the `-wal` file included, with profile auto-detection
 - **Archive inspector** — ZIP / TAR listing, zip-slip detection, safe extract
 - **IOC checks** — single hash or a hash-list file
 - **Batch scanner**, **timeline**, **keyword search**, **network artifact probe**,
-  **system artifact scan** and **JSON report export**
+  **system artifact scan** and **reports** as text, JSON
+  and self-contained HTML page
 - Interactive menu with no arguments, plus deterministic CLI subcommands
 
 ---
@@ -89,7 +91,7 @@ report, and also works as a one-line command in a pipeline. That is OBiopsy.
 ## 📥 Install / Download
 
 **Prebuilt Linux x86-64 binary** — download `OBiopsy` from the
-[v1.0 release](https://github.com/owlsecx/OBiopsy/releases/tag/v1.0):
+[v2.0.0 release](https://github.com/owlsecx/OBiopsy/releases/tag/v2.0.0):
 
 ```bash
 chmod +x OBiopsy
@@ -121,16 +123,18 @@ OBiopsy hash  suspicious.bin --extra
 OBiopsy identify suspicious.bin
 OBiopsy entropy suspicious.bin
 OBiopsy strings -n 8 -g http suspicious.bin
-OBiopsy patterns suspicious.bin         # exit 2 if any pattern hits
-OBiopsy network suspicious.bin          # URLs / IPs / emails as JSON
+OBiopsy patterns suspicious.bin         # exit 2 on a hit (addresses and host names alone do not count)
+OBiopsy network suspicious.bin          # URLs / addresses / hosts / emails / paths as JSON
 OBiopsy json suspicious.bin -o report.json
+OBiopsy html suspicious.bin -o report.html
 OBiopsy ioc suspicious.bin <known-hash> # exit 10 on match
 OBiopsy ioclist suspicious.bin iocs.txt # exit 10 on match
 OBiopsy batch ./dropzone --max 500      # JSON lines
 ```
 
 Exit codes make the CLI pipeline-friendly: `patterns` returns `2` on a hit,
-`ioc` / `ioclist` return `10` on a match.
+`ioc` / `ioclist` return `10` on a match, everything that failed returns `1`. Texts and patterns are
+searched in the first 64 MB of a file, and it is said when a file is larger; hashes and entropy cover all of it.
 
 ---
 
@@ -153,6 +157,10 @@ obiopsy/browser.py
 obiopsy/cli.py
 obiopsy/constants.py
 obiopsy/engine.py
+obiopsy/full.py
+obiopsy/htmlkit.py
+obiopsy/identity.py
+obiopsy/interrupt.py
 obiopsy/menu.py
 obiopsy/report.py
 obiopsy/ui.py

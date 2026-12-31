@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
+import lzma
 import os
 import re
-import json
-import shutil
-import hashlib
 import tarfile
 import zipfile
+import zlib
 import platform
 import subprocess
 from pathlib import Path
 from datetime import datetime, timezone
 
-from . import DEV, TOOL, VERSION
-from .constants import REPORT_DIR, SEV_COLOR, SUSPICIOUS_PATTERNS
-from .engine import ForensicEngine
-from .report import Report, _offer_save
-from .ui import C, SEP, _ask, _ask_int, _ask_path, _err, _hit, _info, _ok, _progress, _sec, _warn, banner, clear, color, pause
+from .browser import user_home
+from .constants import COMPRESSED, NETWORK_PATTERNS, SEV_COLOR, SUSPICIOUS_PATTERNS
+from .engine import ForensicEngine, MAX_SCAN, is_plain_file, open_evidence, read_evidence
+from .full import full_html, full_report, read_hash_list
+from .report import Report, _offer_save, free_name, write_report
+from .ui import C, SEP, _ask, _ask_int, _ask_path, _err, _hit, _info, _ok, _progress, _sec, _warn, banner, clear, color, pause, plain
 
 
 def action_file_forensics():
@@ -27,31 +30,25 @@ def action_file_forensics():
     print(color("  Magic bytes · Entropy · Metadata · Hashes · Strings · YARA patterns\n", C.DIM))
 
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found.")
-        pause(); return
-    if os.path.isdir(path):
-        _err("Path is a directory — use Batch Scanner for directories.")
-        pause(); return
-
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
     file_size = os.path.getsize(path)
-    SAMPLE    = min(file_size, 20 * 1024 * 1024)   # 20 MB for entropy/strings
-    HEX_BYTES = 256                                  # bytes for hex dump
 
-    _info(f"Analyzing  {color(str(Path(path).resolve()), C.WHITE)} …")
+    _info(f"Analyzing  {color(plain(Path(path).resolve()), C.WHITE)} …")
     print()
 
     rep = Report(f"Deep File Forensics — {Path(path).name}")
     fe  = ForensicEngine()
 
-    with open(path, "rb") as f:
-        header_bytes = f.read(HEX_BYTES)
-        f.seek(0)
-        sample_bytes = f.read(SAMPLE)
+    meta = fe.metadata(path)                # before anything is read
+    sample_bytes = read_evidence(path)
+    header_bytes = sample_bytes[:256]
+    if file_size > len(sample_bytes):
+        _warn(f"Strings and patterns cover the first {len(sample_bytes):,} bytes; entropy and hashes the whole file.")
 
     # ── Identity ───────────────────────────────────────────────────────────
     _sec("IDENTITY")
-    identity = fe.identify(header_bytes)
+    identity = fe.identify(sample_bytes)
     _hit("File type",     identity,                   C.CYAN)
     _hit("Name",          Path(path).name,             C.WHITE)
     _hit("Extension",     Path(path).suffix or "(none)", C.WHITE)
@@ -63,7 +60,7 @@ def action_file_forensics():
     rep.row("Size",       f"{file_size:,} bytes")
 
     # ── Hex dump ───────────────────────────────────────────────────────────
-    _sec("HEX DUMP  (first 256 bytes)")
+    _sec("HEX DUMP  (first 128 bytes)")
     for ln in fe.hexdump(header_bytes[:128]):
         print(color(ln, C.DIM))
     rep.section("HEX DUMP (first 128 bytes)")
@@ -91,11 +88,9 @@ def action_file_forensics():
 
     # ── Entropy ────────────────────────────────────────────────────────────
     _sec("ENTROPY ANALYSIS")
-    ent               = fe.entropy(sample_bytes)
+    ent               = fe.file_entropy(path)
     label, ecol       = fe.entropy_label(ent)
-    note              = f"  (sample: {SAMPLE:,} / {file_size:,} bytes)" \
-                        if SAMPLE < file_size else ""
-    _hit("Shannon entropy",   f"{ent:.6f} bits/byte{note}", ecol)
+    _hit("Shannon entropy",   f"{ent:.6f} bits/byte", ecol)
     _hit("Interpretation",    label,                         ecol)
     bar_filled = int(ent / 8 * 40)
     bar = color("█" * bar_filled, ecol) + color("░" * (40 - bar_filled), C.DIM)
@@ -103,7 +98,6 @@ def action_file_forensics():
     rep.section("ENTROPY")
     rep.row("Shannon entropy",  f"{ent:.6f}")
     rep.row("Interpretation",   label)
-    rep.row("Sample size",      f"{SAMPLE:,} bytes")
 
     # Sliding-window entropy map (first ~1 MB)
     win, step = 4096, 4096
@@ -123,7 +117,7 @@ def action_file_forensics():
                 print(f"  {color(f'0x{i:08X}', C.GREY)}  [{bar}]  {color(f'{e:.3f}', zc)}")
         if zones:
             _warn(f"{len(zones)} high-entropy window(s) ≥ 7.0")
-            for off, e in zones[:20]:
+            for off, e in zones:
                 rep.line(f"  0x{off:08X}  H={e:.4f}")
         else:
             _ok("No high-entropy windows in map sample.")
@@ -131,7 +125,6 @@ def action_file_forensics():
 
     # ── Metadata ───────────────────────────────────────────────────────────
     _sec("FILE METADATA")
-    meta = fe.metadata(path)
     for k, v in meta.items():
         _hit(k, v)
     rep.section("FILE METADATA")
@@ -157,60 +150,45 @@ def action_file_forensics():
     _sec("STRING EXTRACTION")
     min_str = _ask_int("Minimum string length", 8, 4, 64)
     max_str = _ask_int("Max strings to show",   50, 1, 500)
-    strings = fe.extract_strings(sample_bytes[:500_000], min_len=min_str,
-                                   max_count=max_str)
-    shown = 0
-    rep.section(f"STRINGS (min={min_str}, max={max_str})")
-    for offset, enc, s in strings:
-        if shown >= max_str:
-            break
-        if len(set(s)) < 3:
-            continue
+    strings = [x for x in fe.extract_strings(sample_bytes, min_len=min_str) if len(set(x[2])) >= 3]
+    rep.section(f"STRINGS (min={min_str}, first {min(max_str, len(strings))} of {len(strings)})")
+    for n, (offset, enc, s) in enumerate(strings[:max_str], 1):
         enc_c = color(f"[{enc}]", C.DIM)
         off_c = color(f"0x{offset:08X}", C.GREY)
-        _hit(f"[{shown+1:03}] {off_c}", f"{enc_c} {color(s[:100], C.MAGENTA)}")
-        rep.line(f"  [{shown+1:03}] 0x{offset:08X} [{enc}] {s[:100]}")
-        shown += 1
-    if shown == 0:
-        _info("No strings of sufficient length found in sample.")
+        _hit(f"[{n:03}] {off_c}", f"{enc_c} {color(s, C.MAGENTA)}")
+        rep.line(f"  [{n:03}] 0x{offset:08X} [{enc}] {s}")
+    if not strings:
+        _info("No strings of sufficient length found.")
+    elif len(strings) > max_str:
+        _info(f"… and {len(strings) - max_str:,} more (menu 5 shows all)")
 
     # ── YARA-style Pattern Match ────────────────────────────────────────────
     _sec("PATTERN MATCHING  (YARA-style)")
-    text_sample = sample_bytes[:2_000_000].decode("latin-1", errors="replace")
-    hits: list[tuple[str, str, str]] = []
-    for pattern, label, sev in SUSPICIOUS_PATTERNS:
-        try:
-            matches = re.findall(pattern, text_sample)
-            if matches:
-                unique = list(dict.fromkeys(m[:60] for m in matches))[:3]
-                hits.append((label, sev, ", ".join(unique)))
-        except re.error:
-            pass
-
-    rep.section("PATTERN MATCHES")
-    if hits:
-        hits.sort(key=lambda x: ["CRITICAL","HIGH","MEDIUM","LOW","INFO"].index(x[1]))
-        for label, sev, examples in hits:
-            sev_c = color(f"[{sev:<8}]", SEV_COLOR.get(sev, C.WHITE))
-            print(f"  {sev_c}  {color(label, C.WHITE)}")
-            print(f"           {color('→ ' + examples, C.DIM)}")
-            rep.line(f"  [{sev}] {label}: {examples}")
-    else:
-        _ok("No suspicious patterns detected.")
-        rep.line("  No suspicious patterns detected.")
+    _show_patterns(rep, fe.scan_patterns(sample_bytes, SUSPICIOUS_PATTERNS))
 
     _offer_save(rep, f"obiopsy_file_{Path(path).stem}")
     pause()
 
+
+def _show_patterns(rep: Report, hits: list) -> None:
+    rep.section("PATTERN MATCHES")
+    for h in hits:
+        print(f"  {color('[' + h['severity'].ljust(8) + ']', SEV_COLOR[h['severity']])}  {color(h['label'], C.WHITE)}  ×{h['count']}")
+        rep.line(f"[{h['severity']}] {h['label']} ×{h['count']}")
+        for ex in h["matches"]:
+            print(f"           {color('→ ' + plain(ex), C.DIM)}")
+            rep.line(f"    → {ex}")
+    if not hits:
+        _ok("No pattern matched.")
+        rep.line("No pattern matched.")
 
 def action_metadata():
     banner()
     _sec("METADATA & HASHES")
     print()
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found.")
-        pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
     rep = Report(f"Metadata & Hashes — {Path(path).name}")
     fe  = ForensicEngine()
@@ -224,8 +202,7 @@ def action_metadata():
         rep.row(k, v)
 
     _sec("FILE TYPE")
-    with open(path, "rb") as f:
-        header = f.read(256)
+    header = read_evidence(path, 33 * 1024)
     identity = fe.identify(header)
     _hit("Type",        identity, C.CYAN)
     _hit("Header (hex)", " ".join(f"{b:02X}" for b in header[:16]), C.DIM)
@@ -253,21 +230,20 @@ def action_ioc_compare():
     print()
 
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found.")
-        pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
     known = _ask("Known IOC hash (MD5 / SHA1 / SHA256)").lower()
     if not known:
         _err("No hash provided."); pause(); return
 
     expected_lens = {32: "MD5", 40: "SHA1", 64: "SHA256"}
-    if len(known) not in expected_lens:
-        _warn(f"Hash length {len(known)} unexpected — will compare against all algorithms.")
+    if len(known) not in expected_lens or not re.fullmatch(r"[0-9a-f]+", known):
+        _err("That is no MD5, SHA1 or SHA256 hash (32, 40 or 64 hex digits)."); pause(); return
 
     _info("Computing hashes…")
     h    = ForensicEngine.hashes(path, extra=False)
-    algo = expected_lens.get(len(known))
+    algo = expected_lens[len(known)]
 
     print()
     if algo:
@@ -298,22 +274,18 @@ def action_strings():
     _sec("STRING EXTRACTOR")
     print()
 
-    path    = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    path = _ask_path("File path")
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
     min_len  = _ask_int("Minimum string length",  6, 3, 100)
     max_cnt  = _ask_int("Maximum strings to show", 200, 1, 9999)
     grep     = _ask("Filter keyword (blank = all)").lower()
 
-    file_size = os.path.getsize(path)
-    SAMPLE    = min(file_size, 50 * 1024 * 1024)
-
-    with open(path, "rb") as f:
-        data = f.read(SAMPLE)
-
-    strings = ForensicEngine.extract_strings(data, min_len=min_len,
-                                              max_count=99999)
+    data = read_evidence(path)
+    if os.path.getsize(path) > len(data):
+        _warn(f"Only the first {len(data):,} bytes are searched.")
+    strings = [x for x in ForensicEngine.extract_strings(data, min_len=min_len) if len(set(x[2])) >= 3]
     if grep:
         strings = [(o, e, s) for o, e, s in strings if grep in s.lower()]
 
@@ -321,20 +293,15 @@ def action_strings():
     rep.section(f"STRINGS (min={min_len}, filter='{grep or '*'}')")
 
     print()
-    _info(f"Found {len(strings):,} strings (showing first {max_cnt})")
+    _info(f"Found {len(strings):,} strings" + (f" (showing the first {max_cnt}, a report holds all)" if len(strings) > max_cnt else ""))
     print()
 
-    shown = 0
-    for offset, enc, s in strings:
-        if shown >= max_cnt:
-            break
-        if len(set(s)) < 3:
-            continue
-        print(f"  {color(f'0x{offset:08X}', C.GREY)}  "
-              f"{color(f'[{enc}]', C.DIM)}  "
-              f"{color(s[:120], C.MAGENTA)}")
-        rep.line(f"  0x{offset:08X} [{enc}] {s[:120]}")
-        shown += 1
+    for n, (offset, enc, s) in enumerate(strings):
+        if n < max_cnt:
+            print(f"  {color(f'0x{offset:08X}', C.GREY)}  "
+                  f"{color(f'[{enc}]', C.DIM)}  "
+                  f"{color(s, C.MAGENTA)}")
+        rep.line(f"  0x{offset:08X} [{enc}] {s}")
 
     _offer_save(rep, f"obiopsy_strings_{Path(path).stem}")
     pause()
@@ -346,8 +313,8 @@ def action_hex_viewer():
     print()
 
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
     file_size = os.path.getsize(path)
     page_size = 512  # bytes per page
@@ -357,12 +324,12 @@ def action_hex_viewer():
         clear()
         banner()
         print(color(
-            f"  File: {path}  │  Size: {file_size:,} bytes  │  "
+            f"  File: {plain(path)}  │  Size: {file_size:,} bytes  │  "
             f"Offset: 0x{offset:08X}  │  Page: {page_size} bytes",
             C.DIM))
         print(SEP)
 
-        with open(path, "rb") as f:
+        with open_evidence(path) as f:
             f.seek(offset)
             chunk = f.read(page_size)
 
@@ -392,7 +359,7 @@ def action_hex_viewer():
                 offset = int(raw, 0)
                 offset = max(0, min(offset, file_size - 1))
             except ValueError:
-                _err("Invalid offset.")
+                _err("Invalid offset."); pause()
         elif cmd in ("Q", "X"):
             break
 
@@ -415,23 +382,17 @@ def action_batch_scan():
     if recurse:
         all_files = [
             p for p in Path(dirpath).rglob(pattern)
-            if p.is_file()
+            if is_plain_file(str(p))
         ]
     else:
         all_files = [
             p for p in Path(dirpath).glob(pattern)
-            if p.is_file()
+            if is_plain_file(str(p))
         ]
 
-    MAX_BATCH = 500
     total = len(all_files)
     if total == 0:
         _warn("No files matched."); pause(); return
-    if total > MAX_BATCH:
-        _warn(f"Capping batch to {MAX_BATCH} files (matched {total:,}).")
-        all_files = all_files[:MAX_BATCH]
-        total = len(all_files)
-
     _info(f"{total:,} file(s) matched. Scanning…")
     print()
 
@@ -443,21 +404,11 @@ def action_batch_scan():
     for i, fp in enumerate(all_files):
         _progress("Scanning", i + 1, total)
         try:
-            with open(fp, "rb") as f:
-                header  = f.read(256)
-                f.seek(0)
-                sample  = f.read(2 * 1024 * 1024)  # 2 MB entropy sample
-
-            ftype   = fe.identify(header)
-            ent     = fe.entropy(sample)
+            ftype   = fe.type_of(str(fp))
+            ent     = fe.file_entropy(str(fp))
             label, ecol = fe.entropy_label(ent)
-            h       = hashlib.sha256()
+            sha256  = fe.hashes(str(fp))["SHA256"]
             sz      = os.path.getsize(fp)
-
-            with open(fp, "rb") as f:
-                for chunk in iter(lambda: f.read(65536), b""):
-                    h.update(chunk)
-            sha256 = h.hexdigest()
 
             results.append({
                 "path":   str(fp),
@@ -468,9 +419,9 @@ def action_batch_scan():
                 "label":  label,
                 "ecol":   ecol,
             })
-        except Exception as e:
+        except OSError as e:
             results.append({
-                "path": str(fp), "type": "ERROR", "size": 0,
+                "path": str(fp), "type": f"NOT READ: {e.strerror}", "size": 0,
                 "entropy": 0.0, "sha256": "", "label": str(e), "ecol": C.RED,
             })
 
@@ -484,38 +435,41 @@ def action_batch_scan():
     for r in results:
         ent_c = color(f"{r['entropy']:.3f}", r["ecol"])
         sz_c  = color(f"{r['size']:>10,} B", C.DIM)
-        type_c = color(r["type"][:30], C.CYAN)
-        path_c = color(r["path"], C.WHITE)
-        print(f"  {ent_c}  {sz_c}  {type_c:<32}  {path_c}")
+        type_c = color(r["type"][:30].ljust(30), C.CYAN)
+        path_c = color(plain(r["path"]), C.WHITE)
+        print(f"  {ent_c}  {sz_c}  {type_c}  {path_c}")
         rep.line(f"  {r['entropy']:.3f}  {r['size']:,}  {r['type']}  {r['path']}")
         rep.line(f"         SHA256: {r['sha256']}")
 
     # Stats
     print()
     entr_vals = [r["entropy"] for r in results]
-    _info(f"Files scanned  : {len(results):,}")
+    unread = [r for r in results if r["type"].startswith("NOT READ")]
+    _info(f"Files scanned  : {len(results) - len(unread):,}")
+    if unread:
+        _warn(f"Not readable   : {len(unread):,}")
     _info(f"Avg entropy    : {sum(entr_vals)/len(entr_vals):.4f}" if entr_vals else "")
-    _info(f"Max entropy    : {max(entr_vals):.4f}  ← {results[0]['path']}" if entr_vals else "")
-    high_risk = [r for r in results if r["entropy"] >= 7.2]
+    _info(f"Max entropy    : {max(entr_vals):.4f}  ← {plain(results[0]['path'])}" if entr_vals else "")
+    high_risk = [r for r in results if r["entropy"] >= 7.5 and not any(k in r["type"] for k in COMPRESSED)]
     if high_risk:
         print()
-        _warn(f"{len(high_risk)} file(s) with entropy ≥ 7.2  (likely encrypted/packed):")
+        _warn(f"{len(high_risk)} file(s) with entropy ≥ 7.5 that are in no known compressed format (encrypted or packed?):")
         for r in high_risk:
-            print(f"    {color(r['path'], C.RED)}")
+            print(f"    {color(plain(r['path']), C.RED)}")
 
     _offer_save(rep, "obiopsy_batch")
     if _ask("Also export CSV summary? (y/n)", "y").lower() == "y":
-        REPORT_DIR.mkdir(exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        csvp = REPORT_DIR / f"obiopsy_batch_{ts}.csv"
-        with open(csvp, "w", encoding="utf-8") as cf:
-            cf.write("path,type,size,entropy,sha256\n")
-            for r in results:
-                p = r["path"].replace('"', "'")
-                cf.write(f'"{p}","{r["type"]}",{r["size"]},{r["entropy"]:.6f},{r["sha256"]}\n')
-        _ok(f"CSV → {csvp}")
+        buf = io.StringIO()
+        out = csv.writer(buf)
+        out.writerow(["path", "type", "size", "entropy", "sha256"])
+        out.writerows([r["path"], r["type"], r["size"], f"{r['entropy']:.6f}", r["sha256"]] for r in results)
+        try:
+            csvp = free_name("obiopsy_batch", ".csv")
+            write_report(csvp, buf.getvalue())
+            _ok(f"CSV → {csvp.resolve()}")
+        except OSError as e:
+            _err(f"Not saved: {e}")
     pause()
-
 
 def action_pattern_match():
     banner()
@@ -523,49 +477,25 @@ def action_pattern_match():
     print(color("  Scan a file for built-in or custom regex patterns.\n", C.DIM))
 
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
-    file_size = os.path.getsize(path)
-    SAMPLE    = min(file_size, 10 * 1024 * 1024)
-
-    with open(path, "rb") as f:
-        data = f.read(SAMPLE)
-    text = data.decode("latin-1", errors="replace")
-
+    data = read_evidence(path)
+    if os.path.getsize(path) > len(data):
+        _warn(f"Only the first {len(data):,} bytes are searched.")
     custom_raw = _ask("Add custom regex pattern (blank to skip)")
 
     patterns = list(SUSPICIOUS_PATTERNS)
     if custom_raw:
+        try:
+            re.compile(custom_raw.encode())
+        except re.error as e:
+            _err(f"Not a valid pattern: {e}"); pause(); return
         patterns.append((custom_raw, "Custom Pattern", "HIGH"))
 
     rep = Report(f"Pattern Match — {Path(path).name}")
-    rep.section("PATTERN MATCH RESULTS")
-
-    hits: list[tuple[str, str, list[str]]] = []
-    for pattern, label, sev in patterns:
-        try:
-            matches = re.findall(pattern, text)
-            if matches:
-                unique = list(dict.fromkeys(m[:80] for m in matches))[:5]
-                hits.append((label, sev, unique))
-        except re.error as e:
-            _warn(f"Regex error in '{label}': {e}")
-
     print()
-    if not hits:
-        _ok("No patterns matched.")
-        rep.line("  No patterns matched.")
-    else:
-        hits.sort(key=lambda x: ["CRITICAL","HIGH","MEDIUM","LOW","INFO"].index(x[1]))
-        for label, sev, examples in hits:
-            sev_c = color(f"[{sev:<8}]", SEV_COLOR.get(sev, C.WHITE))
-            print(f"  {sev_c}  {color(label, C.WHITE)}")
-            for ex in examples:
-                print(f"           {color('→ ' + ex, C.DIM)}")
-            rep.line(f"  [{sev}] {label}")
-            for ex in examples:
-                rep.line(f"       → {ex}")
+    _show_patterns(rep, ForensicEngine.scan_patterns(data, patterns))
 
     _offer_save(rep, f"obiopsy_patterns_{Path(path).stem}")
     pause()
@@ -578,59 +508,27 @@ def action_network_probe():
                 C.DIM))
 
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
-    file_size = os.path.getsize(path)
-    SAMPLE    = min(file_size, 20 * 1024 * 1024)
-
-    with open(path, "rb") as f:
-        data = f.read(SAMPLE)
-    text = data.decode("latin-1", errors="replace")
-
-    PATTERNS = {
-        "IPv4 addresses":
-            r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b",
-        "IPv6 addresses":
-            r"\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b",
-        "HTTP/HTTPS URLs":
-            r"https?://[^\s'\"<>]{5,200}",
-        "FTP URLs":
-            r"ftp://[^\s'\"<>]{5,200}",
-        "Email addresses":
-            r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}",
-        "Hostnames / Domains":
-            r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,6}\b",
-        "Windows UNC paths":
-            r"\\\\[a-zA-Z0-9._-]+\\[^\s'\"]{1,200}",
-        "Unix paths":
-            r"/(?:[a-zA-Z0-9._\-]+/){1,}[a-zA-Z0-9._\-]*",
-        "Registry keys":
-            r"HKEY_[A-Z_]+(?:\\[A-Za-z0-9_ ]+){1,}",
-        "MAC addresses":
-            r"\b(?:[0-9a-fA-F]{2}[:\-]){5}[0-9a-fA-F]{2}\b",
-        "Bitcoin addresses":
-            r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b",
-    }
-
+    data = read_evidence(path)
+    if os.path.getsize(path) > len(data):
+        _warn(f"Only the first {len(data):,} bytes are searched.")
     rep = Report(f"Network Artifacts — {Path(path).name}")
     total_found = 0
-
-    for label, pattern in PATTERNS.items():
-        try:
-            matches = list(dict.fromkeys(re.findall(pattern, text)))
-            if not matches:
-                continue
-            _sec(label.upper())
-            rep.section(label.upper())
-            for m in matches[:40]:
-                print(f"  {color('→', C.DIM)}  {color(m[:120], C.TEAL)}")
-                rep.line(f"  {m[:120]}")
-            if len(matches) > 40:
-                _info(f"  … and {len(matches)-40} more")
-            total_found += len(matches)
-        except re.error:
-            pass
+    for key, matches in ForensicEngine.network_artifacts(data).items():
+        if not matches:
+            continue
+        label = NETWORK_PATTERNS[key][0].upper()
+        _sec(label)
+        rep.section(label)
+        for m in matches[:40]:
+            print(f"  {color('→', C.DIM)}  {color(plain(m), C.TEAL)}")
+        for m in matches:
+            rep.line(m)
+        if len(matches) > 40:
+            _info(f"  … and {len(matches)-40} more, a report holds all")
+        total_found += len(matches)
 
     print()
     if total_found == 0:
@@ -648,19 +546,17 @@ def action_binary_inspector():
     print(color("  Deep inspection of Windows PE and Linux ELF executables.\n", C.DIM))
 
     path = _ask_path("Binary file path")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
-    file_size = os.path.getsize(path)
-    LOAD_MAX  = min(file_size, 30 * 1024 * 1024)
-
-    with open(path, "rb") as f:
-        data = f.read(LOAD_MAX)
+    data = read_evidence(path)
+    if os.path.getsize(path) > len(data):
+        _warn(f"Only the first {len(data):,} bytes are searched.")
 
     fe  = ForensicEngine()
     rep = Report(f"Binary Inspection — {Path(path).name}")
 
-    ftype = fe.identify(data[:16])
+    ftype = fe.identify(data)
     _info(f"Detected: {color(ftype, C.CYAN)}")
     print()
 
@@ -681,7 +577,7 @@ def action_binary_inspector():
             m.rstrip(b"\x00").decode("ascii", errors="replace").lower()
             for m in re.findall(dll_re, data)
         ))
-        for d in dlls[:30]:
+        for d in dlls:
             _hit("DLL", d, C.ORANGE)
             rep.row("DLL", d)
 
@@ -715,7 +611,7 @@ def action_binary_inspector():
             m.rstrip(b"\x00").decode("ascii", errors="replace")
             for m in re.findall(so_re, data)
         ))
-        for lib in libs[:30]:
+        for lib in libs:
             _hit(".so", lib, C.ORANGE)
             rep.row(".so", lib)
 
@@ -747,7 +643,7 @@ def action_timeline():
         _err("Directory not found."); pause(); return
 
     recurse = _ask("Recurse? (y/n)", "y").lower() == "y"
-    sort_by = _ask("Sort by: [m]odified / [c]reated / [a]ccessed", "m").lower()
+    sort_by = _ask("Sort by: [m]odified / [c]hanged (inode) / [a]ccessed", "m").lower()
 
     if recurse:
         all_files = list(Path(dirpath).rglob("*"))
@@ -756,6 +652,7 @@ def action_timeline():
     all_files = [f for f in all_files if f.is_file()]
 
     events: list[tuple[float, str, str]] = []
+    unread = 0
     for fp in all_files:
         try:
             st = fp.stat()
@@ -763,28 +660,31 @@ def action_timeline():
             elif sort_by == "a": ts = st.st_atime
             else:                 ts = st.st_mtime
             events.append((ts, str(fp), f"{st.st_size:,} B"))
-        except Exception:
-            pass
+        except OSError:
+            unread += 1
 
     events.sort(key=lambda x: x[0], reverse=True)
 
     rep = Report(f"Timeline — {dirpath}")
     rep.section("FILE TIMELINE (newest first)")
-    ts_label = {"m": "Modified", "c": "Created", "a": "Accessed"}.get(sort_by, "Modified")
+    ts_label = {"m": "Modified", "c": "Changed", "a": "Accessed"}.get(sort_by, "Modified")
 
     print()
-    print(f"  {color(ts_label + ' (UTC)'.ljust(26), C.DIM)}"
-          f"  {color('Size'.ljust(14), C.DIM)}"
+    print(f"  {color((ts_label + ' (UTC)').ljust(19), C.DIM)}"
+          f"  {color('Size'.rjust(12), C.DIM)}"
           f"  {color('Path', C.DIM)}")
     print(SEP)
 
-    for ts, fp, sz in events[:200]:
+    for n, (ts, fp, sz) in enumerate(events):
         ts_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        print(f"  {color(ts_str, C.DIM)}  {color(sz.rjust(12), C.GREY)}  {color(fp, C.WHITE)}")
+        if n < 200:
+            print(f"  {color(ts_str, C.DIM)}  {color(sz.rjust(12), C.GREY)}  {color(plain(fp), C.WHITE)}")
         rep.line(f"  {ts_str}  {sz}  {fp}")
 
     if len(events) > 200:
-        _warn(f"Showing 200 of {len(events):,} files.")
+        _warn(f"Showing 200 of {len(events):,} files, a report holds all.")
+    if unread:
+        _warn(f"{unread} file(s) could not be looked at.")
 
     _offer_save(rep, "obiopsy_timeline")
     pause()
@@ -823,37 +723,63 @@ def action_keyword_search():
     rep   = Report(f"Keyword Search — '{keyword}'")
     rep.section(f"RESULTS for '{keyword}'")
     total = shown = 0
+    unread, partly = [], []
 
     for fp in all_files:
         try:
-            with open(fp, "rb") as f:
-                raw = f.read(5 * 1024 * 1024)
-            text = raw.decode("utf-8", errors="replace")
+            raw = read_evidence(str(fp))
+            if fp.stat().st_size > len(raw):
+                partly.append(fp)
+            wide = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+            text = raw.decode("utf-16" if wide else "utf-8", errors="replace")
             file_hits = []
             for lineno, line in enumerate(text.splitlines(), 1):
                 if pat.search(line):
-                    file_hits.append((lineno, line.rstrip()[:160]))
+                    file_hits.append((lineno, plain(line.rstrip().replace("\t", "    "))))
             if file_hits:
                 total += len(file_hits)
                 print()
-                print(f"  {color(str(fp), C.YELLOW + C.BOLD)}")
-                rep.line(f"\n  FILE: {fp}")
+                print(f"  {color(plain(fp), C.YELLOW + C.BOLD)}")
+                rep.line(f"FILE: {fp}")
                 for lineno, line in file_hits:
+                    rep.line(f"  {lineno:5} │ {line}")
                     if shown >= max_lines:
-                        break
+                        continue
                     highlighted = pat.sub(
                         lambda m: color(m.group(0), C.RED + C.BOLD), line)
                     print(f"  {color(str(lineno).rjust(5), C.DIM)} │ {highlighted}")
-                    rep.line(f"  {lineno:5} │ {line}")
                     shown += 1
-        except Exception:
-            pass
+        except OSError:
+            unread.append(fp)
 
     print()
     _info(f"Total matches: {color(str(total), C.GREEN)}  across {len(all_files):,} file(s)")
+    if total > shown:
+        _info(f"{total - shown} more line(s) are only in a report.")
+    if unread:
+        _warn(f"{len(unread)} file(s) could not be read, e.g. {plain(unread[0])}")
+    if partly:
+        _warn(f"{len(partly)} large file(s) were searched only in their first {MAX_SCAN:,} bytes, e.g. {plain(partly[0])}")
     _offer_save(rep, "obiopsy_keyword")
     pause()
 
+
+MAX_EXTRACT = 1024 ** 3                    # a small archive can hold more than the disk
+
+def _unsafe(name: str) -> bool:
+    parts = name.replace("\\", "/").split("/")
+    return name.startswith(("/", "\\")) or ".." in parts or bool(re.match(r"[A-Za-z]:", name))
+
+def _copy_member(src, dest: Path, left: int) -> int:
+    """Copies at most left bytes; returns how many, or raises."""
+    done = 0
+    with src, open(dest, "xb") as out:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            done += len(chunk)
+            if done > left:
+                raise ValueError(f"more than {MAX_EXTRACT:,} bytes in all: stopped")
+            out.write(chunk)
+    return done
 
 def action_archive_inspect():
     banner()
@@ -862,8 +788,8 @@ def action_archive_inspect():
                 C.DIM))
 
     path = _ask_path("Archive path (.zip / .tar / .tar.gz / .tgz)")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
     rep = Report(f"Archive Inspect — {Path(path).name}")
     rep.section("ARCHIVE CONTENTS")
@@ -876,30 +802,31 @@ def action_archive_inspect():
                 for info in zf.infolist():
                     # Zip-slip indicator
                     name = info.filename
-                    bad = name.startswith("/") or ".." in Path(name).parts
+                    bad = _unsafe(name)
                     flag = " !PATH" if bad else ""
                     members.append((name, info.file_size, flag))
                     print(f"  {color(f'{info.file_size:>12,} B', C.DIM)}  "
-                          f"{color(name[:80], C.RED if bad else C.WHITE)}"
+                          f"{color(plain(name), C.RED if bad else C.WHITE)}"
                           f"{color(flag, C.RED)}")
                     rep.line(f"  {info.file_size:>12}  {name}{flag}")
         elif tarfile.is_tarfile(path):
             _ok("Detected TAR archive")
             with tarfile.open(path, "r:*") as tf:
-                for info in tf.getmembers():
+                for info in tf:
                     name = info.name
-                    bad = name.startswith("/") or ".." in Path(name).parts
+                    bad = _unsafe(name)
                     flag = " !PATH" if bad else ""
                     members.append((name, info.size, flag))
                     print(f"  {color(f'{info.size:>12,} B', C.DIM)}  "
-                          f"{color(name[:80], C.RED if bad else C.WHITE)}"
+                          f"{color(plain(name), C.RED if bad else C.WHITE)}"
                           f"{color(flag, C.RED)}")
                     rep.line(f"  {info.size:>12}  {name}{flag}")
         else:
             _err("Not a recognized ZIP or TAR archive.")
             pause(); return
-    except Exception as e:
-        _err(f"Archive error: {e}"); pause(); return
+    except (OSError, ValueError, EOFError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError) as e:
+        _err(f"Archive is broken or cut off: {e}")
+        rep.line(f"Broken or cut off: {e}")
 
     print()
     _info(f"Members: {len(members)}")
@@ -908,10 +835,13 @@ def action_archive_inspect():
         _warn(f"{bad_n} member(s) have suspicious paths (zip-slip / absolute).")
 
     if _ask("Extract safe members into report sandbox? (y/n)", "n").lower() == "y":
-        out = REPORT_DIR / f"extract_{Path(path).stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        out.mkdir(parents=True, exist_ok=True)
+        try:
+            out = free_name(f"extract_{Path(path).stem}", "")
+            out.mkdir(mode=0o700)
+        except OSError as e:
+            _err(f"No folder for it: {e}"); pause(); return
         out_res = out.resolve()
-        extracted = 0
+        extracted = used = 0
         try:
             if zipfile.is_zipfile(path):
                 with zipfile.ZipFile(path, "r") as zf:
@@ -919,16 +849,18 @@ def action_archive_inspect():
                         if info.is_dir():
                             continue
                         name = info.filename
-                        if name.startswith("/") or ".." in Path(name).parts:
-                            _warn(f"Skipped unsafe: {name}")
+                        if _unsafe(name):
+                            _warn(f"Skipped unsafe: {plain(name)}")
                             continue
                         dest = (out / name).resolve()
                         if not str(dest).startswith(str(out_res) + os.sep):
-                            _warn(f"Skipped escape: {name}")
+                            _warn(f"Skipped escape: {plain(name)}")
                             continue
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(info) as srcf, open(dest, "wb") as dstf:
-                            shutil.copyfileobj(srcf, dstf, 1024 * 1024)
+                        if dest.exists():
+                            _warn(f"Skipped, name occurs twice: {plain(name)}")
+                            continue
+                        used += _copy_member(zf.open(info), dest, MAX_EXTRACT - used)
                         extracted += 1
             else:
                 with tarfile.open(path, "r:*") as tf:
@@ -936,24 +868,27 @@ def action_archive_inspect():
                         if not info.isfile():
                             continue
                         name = info.name
-                        if name.startswith("/") or ".." in Path(name).parts:
-                            _warn(f"Skipped unsafe: {name}")
+                        if _unsafe(name):
+                            _warn(f"Skipped unsafe: {plain(name)}")
                             continue
                         dest = (out / name).resolve()
                         if not str(dest).startswith(str(out_res) + os.sep):
-                            _warn(f"Skipped escape: {name}")
+                            _warn(f"Skipped escape: {plain(name)}")
                             continue
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         srcf = tf.extractfile(info)
                         if srcf is None:
                             continue
-                        with srcf, open(dest, "wb") as dstf:
-                            shutil.copyfileobj(srcf, dstf, 1024 * 1024)
+                        if dest.exists():
+                            _warn(f"Skipped, name occurs twice: {plain(name)}")
+                            continue
+                        used += _copy_member(srcf, dest, MAX_EXTRACT - used)
                         extracted += 1
             _ok(f"Extracted {extracted} file(s) → {out}")
             rep.line(f"Extracted {extracted} → {out}")
-        except Exception as e:
-            _err(f"Extract failed: {e}")
+        except (OSError, ValueError, RuntimeError, EOFError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError) as e:
+            _err(f"Stopped after {extracted} file(s): {e}")
+            rep.line(f"Extraction stopped after {extracted} file(s): {e}")
 
     _offer_save(rep, f"obiopsy_archive_{Path(path).stem}")
     pause()
@@ -972,16 +907,9 @@ def action_ioc_list():
     if not list_path or not os.path.isfile(list_path):
         _err("Hash list not found."); pause(); return
 
-    iocs: set[str] = set()
-    with open(list_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            # take first token
-            tok = line.split()[0].lower()
-            if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}", tok):
-                iocs.add(tok)
+    iocs, useless = read_hash_list(list_path)
+    if useless:
+        _warn(f"{useless} line(s) of the list hold no MD5, SHA1 or SHA256 hash.")
     if not iocs:
         _err("No valid MD5/SHA1/SHA256 hashes in list."); pause(); return
     _info(f"Loaded {len(iocs):,} IOC hash(es)")
@@ -989,99 +917,55 @@ def action_ioc_list():
     if os.path.isfile(target):
         files = [Path(target)]
     else:
-        files = [p for p in Path(target).rglob("*") if p.is_file()][:500]
+        files = [p for p in Path(target).rglob("*") if is_plain_file(str(p))]
 
     rep = Report(f"IOC List Compare — {Path(list_path).name}")
     rep.section("MATCHES")
-    hits = 0
+    hits = unread = 0
     for i, fp in enumerate(files, 1):
         _progress("Hashing", i, len(files))
         try:
             h = ForensicEngine.hashes(str(fp), extra=False)
-        except Exception as e:
-            _warn(f"{fp}: {e}"); continue
+        except OSError as e:
+            unread += 1
+            _warn(plain(f"{fp}: {e.strerror}")); continue
         for alg, val in h.items():
             if val.lower() in iocs:
                 hits += 1
-                print(f"\n  {color('MATCH', C.RED + C.BOLD)}  {alg}  {color(str(fp), C.WHITE)}")
+                print(f"\n  {color('MATCH', C.RED + C.BOLD)}  {alg}  {color(plain(fp), C.WHITE)}")
                 print(f"         {color(val, C.ORANGE)}")
                 rep.line(f"MATCH {alg} {val} {fp}")
                 break
     print()
     if hits:
         _warn(f"{hits} file(s) matched IOC list.")
+    elif not files or unread == len(files):
+        _warn("Nothing was compared.")
     else:
-        _ok("No IOC matches.")
+        _ok(f"No IOC matches in {len(files) - unread:,} file(s).")
     _offer_save(rep, "obiopsy_ioclist")
     pause()
 
 
 def action_export_json():
     banner()
-    _sec("EXPORT FULL JSON REPORT")
-    print(color("  Comprehensive JSON forensic report for a single file.\n", C.DIM))
+    _sec("EXPORT FULL REPORT")
+    print(color("  Everything about a single file, as JSON and as a page (HTML).\n", C.DIM))
 
     path = _ask_path("File path")
-    if not path or not os.path.exists(path):
-        _err("File not found."); pause(); return
+    if not is_plain_file(path):
+        _err("No such file."); pause(); return
 
-    file_size = os.path.getsize(path)
-    SAMPLE    = min(file_size, 10 * 1024 * 1024)
-
-    with open(path, "rb") as f:
-        header = f.read(256)
-        f.seek(0)
-        sample = f.read(SAMPLE)
-
-    fe = ForensicEngine()
     _info("Gathering data…")
-
-    out: dict = {
-        "tool":      TOOL,
-        "version":   VERSION,
-        "developer": DEV,
-        "generated": datetime.now().isoformat(),
-        "target":    str(Path(path).resolve()),
-        "identity":  fe.identify(header),
-        "metadata":  fe.metadata(path),
-        "hashes":    fe.hashes(path, extra=True),
-        "entropy": {
-            "value":       round(fe.entropy(sample), 6),
-            "label":       fe.entropy_label(fe.entropy(sample))[0],
-            "sample_bytes": SAMPLE,
-        },
-        "hex_header": " ".join(f"{b:02X}" for b in header[:64]),
-        "strings":   [
-            {"offset": o, "encoding": e, "value": s}
-            for o, e, s in fe.extract_strings(sample[:200_000], min_len=8)[:200]
-        ],
-        "pe_info":   fe.parse_pe(sample) if header[:2] == b"MZ"   else {},
-        "elf_info":  fe.parse_elf(sample) if header[:4] == b"\x7fELF" else {},
-        "patterns": [],
-    }
-
-    # Pattern scan
-    text = sample.decode("latin-1", errors="replace")
-    for pattern, label, sev in SUSPICIOUS_PATTERNS:
-        try:
-            matches = list(dict.fromkeys(re.findall(pattern, text)))[:5]
-            if matches:
-                out["patterns"].append({
-                    "label":    label,
-                    "severity": sev,
-                    "matches":  matches,
-                })
-        except re.error:
-            pass
-
-    REPORT_DIR.mkdir(exist_ok=True)
-    ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
-    fout = REPORT_DIR / f"obiopsy_full_{Path(path).stem}_{ts}.json"
-    fout.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    _ok(f"JSON report saved  →  {fout}")
+    try:
+        res = full_report(path)
+        for suffix, text in ((".json", json.dumps(res, indent=2, ensure_ascii=False)), (".html", full_html(res))):
+            fout = free_name(f"obiopsy_full_{Path(path).stem}", suffix)
+            write_report(fout, text)
+            _ok(f"Report saved  →  {fout.resolve()}")
+    except OSError as e:
+        _err(f"Not saved: {e}")
     pause()
-
 
 def action_system_scan():
     banner()
@@ -1093,23 +977,35 @@ def action_system_scan():
 
     rep = Report("System Artifact Scan")
 
-    def _run(cmd: list[str]) -> str:
-        try:
-            return subprocess.check_output(
-                cmd, stderr=subprocess.DEVNULL, timeout=10
-            ).decode("utf-8", errors="replace").strip()
-        except Exception:
-            return "(unavailable)"
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    if "LD_LIBRARY_PATH_ORIG" in env:       # a packaged program's libraries are not for others
+        env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+
+    def _run(*cmds: list[str]) -> str:
+        """Output of the first command that exists. Some find part of it and still report an error."""
+        why = "(not installed)"
+        for cmd in cmds:
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=30, env=env)
+            except FileNotFoundError:
+                continue
+            except (OSError, subprocess.TimeoutExpired) as e:
+                why = f"({type(e).__name__})"
+                continue
+            text = p.stdout.decode("utf-8", errors="replace").strip()
+            return text or (f"({p.stderr.decode('utf-8', 'replace').strip()})" if p.returncode and p.stderr.strip() else "(nothing)")
+        return why
 
     def _show_section(title: str, data: str, max_lines: int = 20):
         _sec(title)
         rep.section(title)
-        lines = data.splitlines()[:max_lines]
+        lines = data.splitlines()
+        for ln in lines[:max_lines]:
+            print(f"  {color(plain(ln.expandtabs()), C.WHITE)}")
         for ln in lines:
-            print(f"  {color(ln, C.WHITE)}")
-            rep.line(f"  {ln}")
-        if len(data.splitlines()) > max_lines:
-            _info(f"  … {len(data.splitlines())-max_lines} more lines truncated.")
+            rep.line(ln.expandtabs())
+        if len(lines) > max_lines:
+            _info(f"  … {len(lines) - max_lines} more lines, a report holds all.")
 
     _show_section("HOSTNAME & OS",
         f"Hostname : {platform.node()}\n"
@@ -1119,20 +1015,20 @@ def action_system_scan():
         f"Python   : {platform.python_version()}")
 
     _show_section("LOGGED IN USERS",        _run(["who"]))
-    _show_section("LAST LOGINS",            _run(["last", "-n", "20"]))
+    _show_section("LAST LOGINS",            _run(["last", "-n", "20"], ["wtmpdb", "last", "-n", "20"]))
     _show_section("RUNNING PROCESSES",      _run(["ps", "aux"]), 30)
-    _show_section("OPEN NETWORK CONNECTIONS", _run(["ss", "-tunap"]) or _run(["netstat", "-tunap"]), 30)
-    _show_section("LISTENING PORTS",        _run(["ss", "-tlnp"])   or _run(["netstat", "-tlnp"]))
+    _show_section("OPEN NETWORK CONNECTIONS", _run(["ss", "-tunap"], ["netstat", "-tunap"]), 30)
+    _show_section("LISTENING PORTS",        _run(["ss", "-tlnp"], ["netstat", "-tlnp"]))
     _show_section("CRON JOBS (system)",     _run(["cat", "/etc/crontab"]))
-    _show_section("CRON JOBS (user)",       _run(["crontab", "-l"]))
+    _show_section("CRON JOBS (user)",       _run(["crontab", "-l"] + (["-u", os.environ["SUDO_USER"]] if os.environ.get("SUDO_USER") else [])))
     _show_section("SUID/SGID BINARIES",     _run(["find", "/usr", "-perm", "/6000", "-type", "f"]), 20)
     _show_section("RECENTLY MODIFIED FILES (/tmp)",
                   _run(["find", "/tmp", "-newer", "/etc/passwd", "-type", "f"]))
     _show_section("BASH HISTORY",
-                  _run(["cat", str(Path.home() / ".bash_history")]), 30)
+                  _run(["cat", str(user_home() / ".bash_history")]), 30)
 
     # ARP cache
-    arp = _run(["arp", "-n"])
+    arp = _run(["ip", "neigh"], ["arp", "-n"])
     _show_section("ARP CACHE", arp)
 
     # Hosts file

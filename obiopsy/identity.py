@@ -1,0 +1,5 @@
+TOOL = "OBiopsy"
+VERSION = "2.0.0"
+DEV = "khaled.s.haddad"
+SITE = "owlsec.org"
+YEAR = "2026"

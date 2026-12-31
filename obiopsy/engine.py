@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import grp
+import ipaddress
 import os
 import math
+import pwd
+import re
 import stat
 import struct
 import hashlib
@@ -11,30 +15,128 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import Counter
 
-from .constants import MAGIC
+from .constants import CUSTOM, MAGIC, MAGIC_AT, NETWORK_PATTERNS, SEV_ORDER
 from .ui import C
 
 
+MAX_SCAN = 64 * 1024 * 1024               # for texts and patterns; entropy and hashes cover the whole file
+
+def open_evidence(path: str):
+    """Read only, and where the system allows it without changing the access time."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOATIME)
+    except PermissionError:                 # only the owner and root may leave the time alone
+        fd = os.open(path, os.O_RDONLY)
+    return os.fdopen(fd, "rb")
+
+def read_evidence(path: str, limit: int = MAX_SCAN) -> bytes:
+    with open_evidence(path) as f:
+        return f.read(limit)
+
+def is_plain_file(path: str) -> bool:
+    """A pipe or a device would block or never end."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+def _pe_offset(data: bytes) -> int:
+    if len(data) < 0x40:
+        return 0
+    off = struct.unpack_from("<I", data, 0x3C)[0]
+    return off if data[off:off + 4] == b"PE\0\0" or off + 4 > len(data) >= 33 * 1024 else 0
+
+def _is_text(data: bytes) -> bool:
+    if b"\0" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        return len(data) - e.start < 4 and e.start > 0 and e.reason == "unexpected end of data"      # cut in a letter
+    return True
+
+def _views(data: bytes) -> list[bytes]:
+    """The texts in it, and those that take two bytes per letter."""
+    wide = [m.group()[::2] for m in re.finditer(rb"(?:[\x20-\x7e]\x00){4,}", data)]
+    return [b"\n".join(re.findall(rb"[\t\x20-\x7e]{4,}", data)), b"\n".join(wide)]
+
+def _is_ipv6(text: str) -> bool:
+    try:
+        return ipaddress.ip_address(text).version == 6 and len(text.replace(":", "")) > 3
+    except ValueError:
+        return False
+
+def _utc(seconds: float) -> str:
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError, OSError):
+        return "not a valid time"
+
 class ForensicEngine:
 
-    # ── FILE IDENTITY ─────────────────────────────────────────────────────────
+    # ── FILE IDENTITY ──
     @staticmethod
     def identify(data: bytes) -> str:
-        for sig, desc in MAGIC:
-            sig_b = sig.encode() if isinstance(sig, str) else sig
-            if data[:len(sig_b)] == sig_b:
+        """data: the first bytes, 33 KB to recognise every format."""
+        if not data:
+            return "Empty File"
+        if data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
+            # the same mark: a small number of architectures, or the version of a class file
+            return "Java Class File" if struct.unpack(">I", data[4:8])[0] > 40 else "macOS Mach-O Fat Binary"
+        if data[:2] == b"MZ" and not _is_text(data):
+            return "Windows PE Executable" if _pe_offset(data) else "DOS Executable (MZ)"
+        for offset, sig, desc in MAGIC_AT:
+            if data[offset:offset + len(sig)] == sig:
                 return desc
-        try:
-            data[:512].decode("utf-8")
+        for sig, desc in MAGIC:
+            # two letters like BM also begin a sentence
+            if data[:len(sig)] == sig and not (len(sig) <= 3 and sig.isalnum() and _is_text(data)):
+                return desc
+        head = data[:8192]
+        if _is_text(head):
             return "UTF-8 Text / Script"
-        except Exception:
-            pass
-        try:
-            data[:512].decode("latin-1")
-            return "Latin-1 Text"
-        except Exception:
-            pass
+        if b"\0" not in head and sum(b < 32 and b not in b"\t\n\r\f\x1b" or 127 <= b < 160 for b in head) * 200 < len(head):
+            return "Text in an older 8-bit encoding"
         return "Unknown Binary"
+
+    @staticmethod
+    def type_of(path: str) -> str:
+        return ForensicEngine.identify(read_evidence(path, 33 * 1024))
+
+    @staticmethod
+    def file_entropy(path: str) -> float:
+        """Of the whole file"""
+        freq: Counter = Counter()
+        with open_evidence(path) as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                freq.update(chunk)
+        n = sum(freq.values())
+        return max(0.0, -sum((c / n) * math.log2(c / n) for c in freq.values())) if n else 0.0
+
+    # ── PATTERNS ──
+    @staticmethod
+    def scan_patterns(data: bytes, patterns: list) -> list[dict]:
+        """Every pattern that hits, the worst first. Texts of two bytes per letter are read too."""
+        views = _views(data)
+        hits = []
+        for pattern, label, sev in patterns:
+            rx = re.compile(pattern.encode("utf-8"))
+            found = [m.group(0) for view in ([data, views[1]] if label == CUSTOM else views) for m in rx.finditer(view)]
+            if found:
+                hits.append({"label": label, "severity": sev, "count": len(found),
+                             "matches": [m[:200].decode("latin-1") for m in dict.fromkeys(found)][:5]})
+        return sorted(hits, key=lambda h: SEV_ORDER.index(h["severity"]))
+
+    @staticmethod
+    def network_artifacts(data: bytes) -> dict[str, list[str]]:
+        views, out = _views(data), {}
+        for key, (_label, pattern) in NETWORK_PATTERNS.items():
+            rx = re.compile(pattern.encode("latin-1"))
+            values = list(dict.fromkeys(m.group(0).decode("latin-1").rstrip(".,;)") for view in views for m in rx.finditer(view)))
+            if key == "ipv6":
+                values = [v for v in values if _is_ipv6(v)]
+            out[key] = values
+        return out
 
     # ── ENTROPY ───────────────────────────────────────────────────────────────
     @staticmethod
@@ -49,14 +151,14 @@ class ForensicEngine:
     @staticmethod
     def entropy_label(e: float) -> tuple[str, str]:
         if e < 3.0:
-            return "Very low — likely plain text or sparse", C.GREEN
-        if e < 4.5:
-            return "Low — plain / structured data",          C.GREEN
-        if e < 6.0:
-            return "Moderate — partially compressed",        C.YELLOW
-        if e < 7.2:
-            return "High — packed or compressed",            C.ORANGE
-        return  "Very high — encrypted / obfuscated",        C.RED
+            return "Very low — sparse, repeated bytes",      C.GREEN
+        if e < 5.4:
+            return "Low — text or structured data",          C.GREEN
+        if e < 6.8:
+            return "Moderate — ordinary program or mixed data", C.YELLOW
+        if e < 7.5:
+            return "High — partly compressed or packed",     C.ORANGE
+        return  "Very high — compressed or encrypted",       C.RED
 
     # ── HASHES ────────────────────────────────────────────────────────────────
     @staticmethod
@@ -66,8 +168,8 @@ class ForensicEngine:
         sha256 = hashlib.sha256()
         sha512 = hashlib.sha512() if extra else None
         b3     = hashlib.blake2b(digest_size=32) if extra else None
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
+        with open_evidence(path) as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
                 md5.update(chunk);    sha1.update(chunk);   sha256.update(chunk)
                 if sha512: sha512.update(chunk)
                 if b3:     b3.update(chunk)
@@ -114,7 +216,7 @@ class ForensicEngine:
             "File name":     Path(path).name,
             "Extension":     Path(path).suffix or "(none)",
             "Size":          f"{size:,} bytes  ({_sz(float(size))})",
-            "Created":       _ts(st.st_ctime),
+            "Inode changed": _ts(st.st_ctime),
             "Modified":      _ts(st.st_mtime),
             "Accessed":      _ts(st.st_atime),
             "Permissions":   perms,
@@ -126,39 +228,25 @@ class ForensicEngine:
         }
         # Try to get owner name
         try:
-            import pwd, grp
             result["Owner name"] = pwd.getpwuid(st.st_uid).pw_name
             result["Group name"] = grp.getgrgid(st.st_gid).gr_name
-        except Exception:
+        except KeyError:
             pass
         return result
 
-    # ── CHROME TIMESTAMP ──────────────────────────────────────────────────────
+    # ── BROWSER TIMESTAMPS ──
     @staticmethod
     def chrome_ts(ts) -> str:
+        """Microseconds since 1601-01-01"""
+        return _utc(int(ts) / 1_000_000 - 11_644_473_600) if ts else "N/A"
+
+    @staticmethod
+    def firefox_ts(ts) -> str:
+        """Since 1970: visits in microseconds, cookies in seconds or, in new versions, milliseconds"""
         if not ts:
             return "N/A"
-        try:
-            ts = int(ts)
-            if ts <= 0:
-                return "N/A"
-            # WebKit epoch (microseconds since 1601-01-01)
-            if ts > 1_000_000_000_000_000:
-                epoch = 11_644_473_600_000_000
-                return datetime.fromtimestamp(
-                    (ts - epoch) / 1_000_000, tz=timezone.utc
-                ).strftime("%Y-%m-%d %H:%M:%S UTC")
-            # Milliseconds since Unix epoch
-            if ts > 1_000_000_000_000:
-                return datetime.fromtimestamp(
-                    ts / 1000, tz=timezone.utc
-                ).strftime("%Y-%m-%d %H:%M:%S UTC")
-            # Seconds since Unix epoch
-            return datetime.fromtimestamp(
-                ts, tz=timezone.utc
-            ).strftime("%Y-%m-%d %H:%M:%S UTC")
-        except Exception:
-            return "N/A"
+        ts = int(ts)
+        return _utc(ts / (1_000_000 if ts > 100_000_000_000_000 else 1000 if ts > 100_000_000_000 else 1))
 
     # ── HEX DUMP ──────────────────────────────────────────────────────────────
     @staticmethod
@@ -178,43 +266,16 @@ class ForensicEngine:
     def extract_strings(
         data: bytes,
         min_len: int = 6,
-        max_count: int = 500,
+        max_count: int = 0,
         include_wide: bool = True,
     ) -> list[tuple[int, str, str]]:
         """Returns list of (offset, encoding, string)."""
-        results = []
-        printable = set(range(0x20, 0x7F))
-
-        # ASCII strings
-        cur, start = [], 0
-        for idx, b in enumerate(data):
-            if b in printable:
-                if not cur:
-                    start = idx
-                cur.append(chr(b))
-            else:
-                if len(cur) >= min_len:
-                    results.append((start, "ASCII", "".join(cur)))
-                cur = []
-        if len(cur) >= min_len:
-            results.append((start, "ASCII", "".join(cur)))
-
-        # Wide (UTF-16LE) strings
+        results = [(m.start(), "ASCII", m.group().decode("ascii")) for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data)]
         if include_wide:
-            i = 0
-            while i < len(data) - 1:
-                if data[i] in printable and data[i + 1] == 0:
-                    start2, wchars = i, []
-                    while i < len(data) - 1 and data[i] in printable and data[i+1] == 0:
-                        wchars.append(chr(data[i]))
-                        i += 2
-                    if len(wchars) >= min_len:
-                        results.append((start2, "UTF-16LE", "".join(wchars)))
-                else:
-                    i += 1
-
+            results += [(m.start(), "UTF-16LE", m.group()[::2].decode("ascii"))
+                        for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data)]
         results.sort(key=lambda x: x[0])
-        return results[:max_count]
+        return results[:max_count] if max_count else results
 
     # ── PE HEADER PARSER (basic) ──────────────────────────────────────────────
     @staticmethod
@@ -225,6 +286,7 @@ class ForensicEngine:
                 return info
             e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
             if data[e_lfanew:e_lfanew+4] != b"PE\x00\x00":
+                info["Note"] = "DOS program without a PE header"
                 return info
             off   = e_lfanew + 4
             machine = struct.unpack_from("<H", data, off)[0]
@@ -262,7 +324,7 @@ class ForensicEngine:
                            9: "EFI Application", 10: "EFI Boot Driver",
                            11: "EFI Runtime Driver", 14: "Xbox"}
                 info["Subsystem"] = sub_map.get(subsystem, str(subsystem))
-        except Exception as ex:
+        except (struct.error, IndexError, ValueError, OverflowError, OSError) as ex:
             info["Parse error"] = str(ex)
         return info
 
@@ -291,8 +353,13 @@ class ForensicEngine:
                 0x03: "x86",        0x3E: "x86-64",
                 0x28: "ARM",        0xB7: "ARM64 (AArch64)",
                 0x08: "MIPS",       0x16: "PowerPC",
-                0x32: "IA-64",
+                0x32: "IA-64",      0xF3: "RISC-V",
+                0x15: "PowerPC64",  0x2A: "SuperH",
             }.get(e_machine, f"0x{e_machine:04X}")
-        except Exception as ex:
+            end, wide = "<" if ei_data == 1 else ">", ei_class == 2
+            info["Entry point"]  = f"0x{struct.unpack_from(end + ('Q' if wide else 'I'), data, 24)[0]:X}"
+            info["Num segments"] = str(struct.unpack_from(end + "H", data, 56 if wide else 44)[0])
+            info["Num sections"] = str(struct.unpack_from(end + "H", data, 60 if wide else 48)[0])
+        except (struct.error, IndexError, ValueError, OverflowError, OSError) as ex:
             info["Parse error"] = str(ex)
         return info

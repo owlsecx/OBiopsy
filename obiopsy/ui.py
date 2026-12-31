@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 
-from . import DEV, SITE, TOOL, VERSION, YEAR
+from .identity import DEV, SITE, TOOL, VERSION, YEAR
 
 
 class C:
@@ -38,8 +38,13 @@ def color(text: str, clr: str) -> str:
     return clr + str(text) + C.RESET
 
 
+def plain(text) -> str:
+    """Names and texts from evidence may hold characters that change the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
+
 def clear():
-    os.system("cls" if os.name == "nt" else "clear")
+    if sys.stdout.isatty():
+        print("\033[H\033[2J", end="", flush=True)
 
 
 def pause():
@@ -74,6 +79,8 @@ def _hit(label: str, value, col: str = C.WHITE):
 
 
 def _progress(label: str, current: int, total: int, width: int = 30):
+    if not sys.stdout.isatty():
+        return
     pct   = current / total if total else 0
     done  = int(pct * width)
     bar   = color("█" * done, C.CYAN) + color("░" * (width - done), C.DIM)
@@ -118,9 +125,8 @@ def _ask_path(prompt: str) -> str:
 
 
 def _ask_int(prompt: str, default: int, lo: int = 1, hi: int = 99999) -> int:
-    raw = _ask(prompt, str(default))
-    try:
-        v = int(raw)
-        return max(lo, min(hi, v))
-    except ValueError:
-        return default
+    while True:
+        raw = _ask(prompt, str(default))
+        if raw.isdigit() and lo <= int(raw) <= hi:
+            return int(raw)
+        _err(f"A number from {lo} to {hi} is needed.")

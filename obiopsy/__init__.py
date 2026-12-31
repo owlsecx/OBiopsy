@@ -7,11 +7,7 @@
 # Author  : khaled.s.haddad
 # Website : owlsec.org
 
-TOOL = "OBiopsy"
-VERSION = "1.0"
-DEV = "khaled.s.haddad"
-SITE = "owlsec.org"
-YEAR = "2026"
+from .identity import DEV, SITE, TOOL, VERSION, YEAR
 
 __version__ = VERSION
 __author__ = DEV

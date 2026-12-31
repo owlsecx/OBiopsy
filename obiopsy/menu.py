@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-import sys
-import traceback
+import time
 
-from . import DEV, SITE
+from .identity import DEV, SITE
 from .actions import action_archive_inspect, action_batch_scan, action_binary_inspector, action_export_json, action_file_forensics, action_hex_viewer, action_ioc_compare, action_ioc_list, action_keyword_search, action_metadata, action_network_probe, action_pattern_match, action_strings, action_system_scan, action_timeline
 from .browser import action_browser
 from .report import Report
-from .ui import C, SEP, _err, _warn, banner, clear, color, pause
+from .ui import C, SEP, _err, _warn, banner, clear, color, pause, plain
 
 
 def show_help():
     banner()
     print(color("""
   ╔══════════════════════════════════════════════════════════════════════════╗
-  ║                        OBiopsy v1.0 — HELP                               ║
+  ║                        OBiopsy v2.0.0 — HELP                             ║
   ╠══════════════════════════════════════════════════════════════════════════╣
   ║                                                                         ║
   ║  MODULE OVERVIEW                                                        ║
@@ -34,20 +33,20 @@ def show_help():
   ║  [8] Pattern Match          YARA-style regex, custom patterns          ║
   ║  [9] Network Artifact Probe IPs, URLs, domains, emails, MACs          ║
   ║  [A] Binary Inspector       PE/ELF deep parse, imports, symbols        ║
-  ║  [B] Timeline Analysis      File MAC times, sorted chronologically     ║
+  ║  [B] Timeline Analysis      File times, sorted chronologically         ║
   ║  [C] Keyword Search         Grep across files with regex support       ║
-  ║  [D] Export JSON Report     Machine-readable forensic report           ║
+  ║  [D] Export Full Report     Everything about a file, JSON and HTML     ║
   ║  [E] System Artifact Scan   Users, processes, ports, cron, history     ║
   ║  [F] Archive Inspector      ZIP/TAR list, zip-slip detect, sandbox     ║
   ║  [G] IOC Hash List          Bulk compare against hash list file        ║
   ║                                                                         ║
   ║  ENTROPY GUIDE                                                          ║
   ║  ─────────────                                                          ║
-  ║  < 3.0   Very low  — sparse text / many nulls                          ║
-  ║  3–4.5   Low       — plain text, source code                           ║
-  ║  4.5–6.0 Moderate  — mixed / partially compressed                      ║
-  ║  6–7.2   High      — packed / compressed binary                        ║
-  ║  > 7.2   Very high — likely encrypted or obfuscated                    ║
+  ║  < 3.0   Very low  — sparse, repeated bytes                            ║
+  ║  3–5.4   Low       — text, source code, structured data                ║
+  ║  5.4–6.8 Moderate  — ordinary program or mixed data                    ║
+  ║  6.8–7.5 High      — partly compressed or packed                       ║
+  ║  > 7.5   Very high — compressed or encrypted                           ║
   ║                                                                         ║
   ║  BROWSER DATABASE PATHS                                                 ║
   ║  ──────────────────────                                                 ║
@@ -59,7 +58,7 @@ def show_help():
   ║                                                                         ║
   ║  OUTPUT                                                                 ║
   ║  ──────                                                                 ║
-  ║  Reports saved to: obiopsy_reports/  (text + JSON)                     ║
+  ║  Reports saved to: obiopsy_reports/  (text, JSON, HTML)                ║
   ║                                                                         ║
   ║  FORENSIC INTEGRITY                                                     ║
   ║  ──────────────────                                                     ║
@@ -84,7 +83,7 @@ MENU_ITEMS = [
     ("A", "Binary Inspector",         "PE/ELF deep parse · imports · symbols · APIs"),
     ("B", "Timeline Analysis",        "MAC time sort · chronological file listing"),
     ("C", "Keyword Search",           "grep across files · regex · case options"),
-    ("D", "Export JSON Report",       "machine-readable full forensic report"),
+    ("D", "Export Full Report",       "everything about a file as JSON and HTML"),
     ("E", "System Artifact Scan",     "users · processes · ports · cron · bash history"),
     ("F", "Archive Inspector",        "ZIP/TAR list · zip-slip detect · safe extract"),
     ("G", "IOC Hash List",            "compare file(s) against a hash list file"),
@@ -126,8 +125,8 @@ def main_menu():
                 k, name, desc = col1[i]
                 k_c   = color(f"[{k}]", C.GREEN)
                 n_c   = color(f"{name:<28}", C.WHITE)
-                d_c   = color(f"─ {desc}", C.DIM)
-                line += f"  {k_c}  {n_c} {d_c:<46}"
+                d_c   = color(f"─ {desc}".ljust(50), C.DIM)
+                line += f"  {k_c}  {n_c} {d_c}"
             else:
                 line += " " * 80
             if i < len(col2):
@@ -152,16 +151,19 @@ def main_menu():
         if choice in DISPATCH:
             try:
                 DISPATCH[choice]()
-            except Exception as e:
-                _err(f"Unexpected error: {e}")
-                _err(traceback.format_exc())
+            except KeyboardInterrupt:
+                print()
+                _warn("Interrupted.")
+                pause()
+            except (OSError, ValueError, RuntimeError) as e:
+                _err(plain(e))
                 pause()
         elif choice in ("X", "Q", "0", "EXIT", "QUIT"):
             clear()
             print(color(
                 f"\n  [✔] OBiopsy closed.  {DEV}  ·  {SITE}\n",
                 C.CYAN))
-            sys.exit(0)
+            return
         else:
             _warn("Invalid choice — use the key shown in brackets.")
-            import time as _t; _t.sleep(0.5)
+            time.sleep(0.5)

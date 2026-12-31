@@ -2,251 +2,185 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
 import sys
-import json
-import argparse
 from pathlib import Path
-from datetime import datetime
 
-from . import DEV, SITE, TOOL, VERSION
-from .constants import SUSPICIOUS_PATTERNS
-from .engine import ForensicEngine
+from .constants import NETWORK_PATTERNS, SUSPICIOUS_PATTERNS
+from .engine import ForensicEngine, MAX_SCAN, is_plain_file, read_evidence
+from .full import full_html, full_report, read_hash_list
+from .identity import DEV, SITE, TOOL, VERSION
+from .interrupt import single_interrupt
 from .menu import main_menu
-from .ui import C, clear, color
+from .report import write_report
+from .ui import C, color, plain
+
+EXIT_CODES = """exit code: 0 done, 1 failed, 2 pattern found or wrong option, 10 hash matches
+
+Without a command the interactive menu starts."""
 
 
-def cli_mode():
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog=TOOL,
+        prog=TOOL, epilog=EXIT_CODES, formatter_class=argparse.RawDescriptionHelpFormatter,
         description=f"{TOOL} {VERSION} — Advanced Digital Forensics Suite",
     )
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument("-V", "--version", action="version", version=f"{TOOL} {VERSION}")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    # hash
-    p_hash = sub.add_parser("hash", help="Compute hashes of a file")
-    p_hash.add_argument("file")
-    p_hash.add_argument("--extra", action="store_true",
-                         help="Include SHA512 and BLAKE2b")
+    def command(name: str, text: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=text, description=text)
+        p.add_argument("dir" if name == "batch" else "file")
+        return p
 
-    # identify
-    p_id = sub.add_parser("identify", help="Identify file type via magic bytes")
-    p_id.add_argument("file")
+    command("hash", "Compute hashes of a file").add_argument("--extra", action="store_true", help="include SHA512 and BLAKE2b")
+    command("identify", "Identify file type via magic bytes")
+    command("entropy", "Compute Shannon entropy")
+    p = command("strings", "Extract printable strings")
+    p.add_argument("-n", "--min-len", type=int, default=8, help="shortest text (default 8)")
+    p.add_argument("-g", "--grep", default="", help="only texts that hold this")
+    command("ioc", "Compare file hash against a known one").add_argument("hash", help="known IOC hash (MD5/SHA1/SHA256)")
+    command("json", "Everything about a file as JSON").add_argument("-o", "--output", default="", help="write to this file")
+    command("html", "Everything about a file as a self-contained page").add_argument("-o", "--output", required=True, help="write to this file")
+    command("patterns", "YARA-style pattern scan (exit 2 on a hit; addresses and host names alone do not count)")
+    command("network", "Extract network artifacts as JSON")
+    p = command("batch", "Batch scan a directory (JSON lines)")
+    p.add_argument("--max", type=int, default=0, help="stop after so many files (default: all)")
+    command("ioclist", "Compare a file against a hash list").add_argument("list")
+    return ap
 
-    # entropy
-    p_ent = sub.add_parser("entropy", help="Compute Shannon entropy")
-    p_ent.add_argument("file")
 
-    # strings
-    p_str = sub.add_parser("strings", help="Extract printable strings")
-    p_str.add_argument("file")
-    p_str.add_argument("-n", "--min-len", type=int, default=8)
-    p_str.add_argument("-g", "--grep", default="")
+def _note(text: str) -> None:
+    print(f"[!] {text}", file=sys.stderr)
 
-    # ioc
-    p_ioc = sub.add_parser("ioc", help="Compare file hash against IOC")
-    p_ioc.add_argument("file")
-    p_ioc.add_argument("hash", help="Known IOC hash (MD5/SHA1/SHA256)")
 
-    # json
-    p_json = sub.add_parser("json", help="Export JSON report")
-    p_json.add_argument("file")
-    p_json.add_argument("-o", "--output", default="")
+def _searched(path: str) -> bytes:
+    data = read_evidence(path)
+    if os.path.getsize(path) > MAX_SCAN:
+        _note(f"only the first {MAX_SCAN:,} bytes are searched")
+    return data
 
-    # patterns
-    p_pat = sub.add_parser("patterns", help="YARA-style pattern scan")
-    p_pat.add_argument("file")
 
-    # network
-    p_net = sub.add_parser("network", help="Extract network artifacts")
-    p_net.add_argument("file")
-
-    # batch
-    p_bat = sub.add_parser("batch", help="Batch scan a directory (JSON lines)")
-    p_bat.add_argument("dir")
-    p_bat.add_argument("--max", type=int, default=200)
-
-    # ioclist
-    p_il = sub.add_parser("ioclist", help="Compare file against hash list")
-    p_il.add_argument("file")
-    p_il.add_argument("list")
-
-    ap.add_argument("--version", action="version", version=f"{TOOL} {VERSION}")
-
+def cli_mode() -> int:
+    ap = build_parser()
     args = ap.parse_args()
     fe = ForensicEngine()
 
+    if args.cmd == "batch":
+        return _batch(fe, args.dir, args.max)
+    if not is_plain_file(args.file):
+        print(f"[✘] No such file: {plain(args.file)}", file=sys.stderr)
+        return 1
+
     if args.cmd == "hash":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        h = fe.hashes(args.file, extra=args.extra)
-        for alg, val in h.items():
+        for alg, val in fe.hashes(args.file, extra=args.extra).items():
             print(f"{alg:<10} {val}")
-
     elif args.cmd == "identify":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        with open(args.file, "rb") as f:
-            header = f.read(256)
-        print(fe.identify(header))
-
+        print(fe.type_of(args.file))
     elif args.cmd == "entropy":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        with open(args.file, "rb") as f:
-            data = f.read(10 * 1024 * 1024)
-        ent = fe.entropy(data)
-        label, _ = fe.entropy_label(ent)
-        print(f"{ent:.6f}  {label}")
-
+        ent = fe.file_entropy(args.file)
+        print(f"{ent:.6f}  {fe.entropy_label(ent)[0]}")
     elif args.cmd == "strings":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        with open(args.file, "rb") as f:
-            data = f.read(50 * 1024 * 1024)
-        strs = fe.extract_strings(data, min_len=args.min_len)
-        for offset, enc, s in strs:
-            if args.grep and args.grep.lower() not in s.lower():
-                continue
-            print(f"0x{offset:08X}  [{enc}]  {s}")
-
+        if args.min_len < 1:
+            ap.error("--min-len must be at least 1")
+        for offset, enc, s in fe.extract_strings(_searched(args.file), min_len=args.min_len):
+            if args.grep.lower() in s.lower():
+                print(f"0x{offset:08X}  [{enc}]  {s}")
     elif args.cmd == "ioc":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        known = args.hash.lower()
-        expected = {32: "MD5", 40: "SHA1", 64: "SHA256"}
-        algo = expected.get(len(known), "SHA256")
-        h = fe.hashes(args.file)
-        actual = h.get(algo, "").lower()
-        match = actual == known
+        known = args.hash.strip().lower()
+        algo = {32: "MD5", 40: "SHA1", 64: "SHA256"}.get(len(known))
+        if not algo or not re.fullmatch(r"[0-9a-f]+", known):
+            print("[✘] That is no MD5, SHA1 or SHA256 hash (32, 40 or 64 hex digits)", file=sys.stderr)
+            return 1
+        actual = fe.hashes(args.file)[algo]
         print(f"Algorithm : {algo}")
         print(f"File      : {actual}")
         print(f"IOC       : {known}")
-        print(f"Match     : {'YES — ALERT' if match else 'NO'}")
-        sys.exit(10 if match else 0)
-
-    elif args.cmd == "json":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        with open(args.file, "rb") as f:
-            header = f.read(256)
-            f.seek(0)
-            sample = f.read(10 * 1024 * 1024)
-        ent = fe.entropy(sample)
-        out = {
-            "tool":      TOOL,
-            "version":   VERSION,
-            "generated": datetime.now().isoformat(),
-            "target":    str(Path(args.file).resolve()),
-            "identity":  fe.identify(header),
-            "metadata":  fe.metadata(args.file),
-            "hashes":    fe.hashes(args.file, extra=True),
-            "entropy":   {"value": round(ent, 6),
-                          "label": fe.entropy_label(ent)[0]},
-        }
-        serialised = json.dumps(out, indent=2, ensure_ascii=False)
+        print(f"Match     : {'YES — ALERT' if actual == known else 'NO'}")
+        return 10 if actual == known else 0
+    elif args.cmd in ("json", "html"):
+        res = full_report(args.file)
+        text = full_html(res) if args.cmd == "html" else json.dumps(res, indent=2, ensure_ascii=False)
         if args.output:
-            Path(args.output).write_text(serialised, encoding="utf-8")
+            write_report(Path(args.output), text)
             print(f"[✔] Saved: {args.output}")
         else:
-            print(serialised)
-
+            print(text)
     elif args.cmd == "patterns":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        with open(args.file, "rb") as f:
-            text = f.read(10 * 1024 * 1024).decode("latin-1", errors="replace")
-        any_hit = False
-        for pattern, label, sev in SUSPICIOUS_PATTERNS:
-            try:
-                matches = list(dict.fromkeys(re.findall(pattern, text)))[:5]
-            except re.error:
-                continue
-            if matches:
-                any_hit = True
-                print(f"[{sev}] {label}")
-                for m in matches:
-                    print(f"  → {m[:120]}")
-        sys.exit(2 if any_hit else 0)
-
+        hits = fe.scan_patterns(_searched(args.file), SUSPICIOUS_PATTERNS)
+        for h in hits:
+            print(f"[{h['severity']}] {h['label']} ×{h['count']}")
+            for m in h["matches"]:
+                print(f"  → {plain(m)}")
+        return 2 if any(h["severity"] != "INFO" for h in hits) else 0
     elif args.cmd == "network":
-        if not os.path.exists(args.file):
-            print(f"[✘] File not found: {args.file}", file=sys.stderr); sys.exit(1)
-        with open(args.file, "rb") as f:
-            text = f.read(20 * 1024 * 1024).decode("latin-1", errors="replace")
-        pats = {
-            "url": r"https?://[^\s'\"<>]{5,200}",
-            "ipv4": r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b",
-            "email": r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}",
-        }
-        out = {}
-        for k, p in pats.items():
-            out[k] = list(dict.fromkeys(re.findall(p, text)))[:200]
-        print(json.dumps(out, indent=2))
-
-    elif args.cmd == "batch":
-        if not os.path.isdir(args.dir):
-            print(f"[✘] Directory not found: {args.dir}", file=sys.stderr); sys.exit(1)
-        files = [p for p in Path(args.dir).rglob("*") if p.is_file()][:max(1, args.max)]
-        for fp in files:
-            try:
-                with open(fp, "rb") as f:
-                    header = f.read(256)
-                    f.seek(0)
-                    sample = f.read(2 * 1024 * 1024)
-                row = {
-                    "path": str(fp),
-                    "type": fe.identify(header),
-                    "entropy": round(fe.entropy(sample), 6),
-                    "sha256": fe.hashes(str(fp))["SHA256"],
-                    "size": os.path.getsize(fp),
-                }
-                print(json.dumps(row, ensure_ascii=False))
-            except Exception as e:
-                print(json.dumps({"path": str(fp), "error": str(e)}))
-
+        found = fe.network_artifacts(_searched(args.file))
+        print(json.dumps({k: found[k] for k in NETWORK_PATTERNS}, indent=2))
     elif args.cmd == "ioclist":
-        if not os.path.exists(args.file) or not os.path.isfile(args.list):
-            print("[✘] File or list not found", file=sys.stderr); sys.exit(1)
-        iocs = set()
-        with open(args.list, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                tok = line.strip().split()[0].lower() if line.strip() and not line.strip().startswith("#") else ""
-                if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}", tok):
-                    iocs.add(tok)
+        iocs, useless = read_hash_list(args.list)
+        if useless:
+            _note(f"{useless} line(s) of the list hold no hash")
+        if not iocs:
+            print("[✘] The list holds no MD5, SHA1 or SHA256 hash", file=sys.stderr)
+            return 1
         h = fe.hashes(args.file)
-        matched = [alg for alg, val in h.items() if val.lower() in iocs]
+        matched = [alg for alg, val in h.items() if val in iocs]
         print(json.dumps({"file": args.file, "matched": matched, "hashes": h}))
-        sys.exit(10 if matched else 0)
+        return 10 if matched else 0
+    return 0
 
 
-def main():
-    CLI_CMDS = {"hash", "identify", "entropy", "strings", "ioc", "json",
-                "patterns", "network", "batch", "ioclist"}
-    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "--version", "-V"):
-        if sys.argv[1] in ("--version", "-V"):
-            print(f"{TOOL} v{VERSION.lstrip('v')}")
-            sys.exit(0)
-        print(f"{TOOL} v{VERSION.lstrip('v')} — Advanced Digital Forensics Suite")
-        print("Interactive: run with no arguments")
-        print("CLI: hash | identify | entropy | strings | ioc | json | patterns | network | batch | ioclist")
-        print("Use: OBiopsy <cmd> -h  for per-command help")
-        sys.exit(0)
-    if len(sys.argv) > 1 and sys.argv[1] in CLI_CMDS:
-        try:
-            cli_mode()
-        except KeyboardInterrupt:
-            sys.exit(0)
-    else:
-        try:
+def _batch(fe: ForensicEngine, folder: str, limit: int) -> int:
+    if not os.path.isdir(folder):
+        print(f"[✘] Directory not found: {plain(folder)}", file=sys.stderr)
+        return 1
+    done = failed = 0
+    denied: list[str] = []
+    for root, dirs, names in os.walk(folder, onerror=lambda e: denied.append(str(e.filename))):
+        dirs.sort()
+        for name in sorted(names):
+            fp = os.path.join(root, name)
+            if not is_plain_file(fp):
+                continue
+            if limit > 0 and done >= limit:
+                _note(f"stopped after {limit} file(s), there are more (--max)")
+                return 0
+            done += 1
+            try:
+                row = {"path": fp, "type": fe.type_of(fp), "entropy": round(fe.file_entropy(fp), 6),
+                       "sha256": fe.hashes(fp)["SHA256"], "size": os.path.getsize(fp)}
+            except OSError as e:
+                failed += 1
+                row = {"path": fp, "error": str(e)}
+            print(json.dumps(row, ensure_ascii=False).encode("utf-8", "replace").decode())
+    for d in denied:
+        _note(f"folder cannot be read: {plain(d)}")
+    return 1 if failed or denied else 0
+
+
+def main() -> None:
+    single_interrupt()
+    code = 0
+    try:
+        if len(sys.argv) > 1:
+            code = cli_mode()
+        else:
             main_menu()
-        except KeyboardInterrupt:
-            clear()
-            print(color(
-                f"\n  [!] OBiopsy interrupted.  {DEV}  ·  {SITE}\n",
-                C.YELLOW))
-            sys.exit(0)
+    except EOFError:
+        print()
+    except KeyboardInterrupt:
+        print(color(f"\n  [!] OBiopsy interrupted.  {DEV}  ·  {SITE}\n", C.YELLOW), file=sys.stderr)
+        code = 130
+    except BrokenPipeError:                     # "OBiopsy strings FILE | head"
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 1
+    except OSError as e:
+        print(f"[✘] {plain(e)}", file=sys.stderr)
+        code = 1
+    sys.exit(code)
 
 
 if __name__ == "__main__":
